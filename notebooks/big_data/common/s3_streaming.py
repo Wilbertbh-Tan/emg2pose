@@ -4,11 +4,15 @@ This module enables Google Colab Pro (and low-disk machines) to work with the fu
 431.04 GiB emg2pose dataset without downloading or unpacking the raw archive:
 1. Build or load ``tar_index.csv`` (~2.3 MB) once via 512-byte HTTP Range header-hops.
 2. Fetch individual ~18 MB HDF5 recordings directly into RAM via HTTP Range requests.
-3. Run the exact Wilbert-v2 DSP pipeline (2000 Hz -> 50 Hz, 40x compression) on-the-fly.
+3. Run the Wilbert-v2 DSP pipeline (2000 Hz -> 50 Hz, 40x compression) on-the-fly, with
+   causal (forward-only) EMG filters by default.
 4. Persist compact compressed float32 per-user ``.npz`` shards (~35-40 MB/user).
 
-Exact numerical parity with ``notebooks/experiments/01_data_prep/prep.py`` (DATA_VERSION=2)
-is preserved and verified by automated tests.
+With ``causal=False`` the output has exact numerical parity with
+``notebooks/experiments/01_data_prep/prep.py`` (DATA_VERSION=2). The default ``causal=True``
+uses forward-only EMG filters, so the envelope never depends on future EMG samples
+(issue #3); it lags the zero-phase envelope by roughly 40-50 ms. Run ``python s3_streaming.py``
+to execute the self-tests.
 """
 
 from __future__ import annotations
@@ -318,18 +322,20 @@ def select_user_cohort(
     return {"train": chosen_train, "val": val_users, "test": test_users}
 
 
-# ── Wilbert-v2 DSP Functions (Exact Parity with prep.py) ──────────────────────
+# ── Wilbert-v2 DSP Functions (causal by default; prep.py parity with causal=False) ──
 def to_envelope(
     emg_raw: np.ndarray,
     fs: float,
     fs_out: int = FS_OUT,
-    causal: bool = False,
+    causal: bool = True,
 ) -> tuple[np.ndarray, float, np.ndarray]:
     """Raw EMG ``(T, 16)`` -> ``(env_scaled_f32, p95_global, ch_p95_16)``.
 
-    When ``causal=False`` (default), uses zero-phase ``sosfiltfilt`` / ``filtfilt``
-    matching ``notebooks/experiments/01_data_prep/prep.py`` verbatim.
-    When ``causal=True``, uses forward-only ``sosfilt`` / ``lfilter`` for causal ablations.
+    When ``causal=True`` (default), uses forward-only ``sosfilt`` / ``lfilter``, so the envelope
+    at time t depends only on EMG up to t (it lags the zero-phase envelope by ~40-50 ms).
+    When ``causal=False``, uses zero-phase ``sosfiltfilt`` / ``filtfilt`` matching
+    ``notebooks/experiments/01_data_prep/prep.py`` verbatim.
+    The returned scaling by the recording's 95th percentile uses the whole recording in both modes.
     """
     nyq = fs / 2.0
     sos_bp = signal.butter(4, [20.0 / nyq, min(450.0, 0.95 * nyq) / nyq], btype="bandpass", output="sos")
@@ -339,7 +345,10 @@ def to_envelope(
     if causal:
         x = signal.sosfilt(sos_bp, emg_raw, axis=0)
         x = signal.lfilter(b_notch, a_notch, x, axis=0)
-        env = signal.sosfilt(sos_lp, np.abs(x), axis=0)
+        rect = np.abs(x)
+        # Start the low-pass at the first sample's level instead of 0 to shorten the onset ramp.
+        zi = signal.sosfilt_zi(sos_lp)[:, :, None] * rect[0][None, None, :]
+        env, _ = signal.sosfilt(sos_lp, rect, axis=0, zi=zi)
     else:
         x = signal.sosfiltfilt(sos_bp, emg_raw, axis=0)
         x = signal.filtfilt(b_notch, a_notch, x, axis=0)
@@ -395,7 +404,12 @@ def split_labels(n: int, train_fraction: float = TRAIN_FRACTION, gap: int = GAP)
     return lab
 
 
-def simulate_adc_downsample(emg_raw: np.ndarray, fs_raw: float, target_fs: int) -> tuple[np.ndarray, float]:
+def simulate_adc_downsample(
+    emg_raw: np.ndarray,
+    fs_raw: float,
+    target_fs: int,
+    causal: bool = True,
+) -> tuple[np.ndarray, float]:
     """Anti-aliased hardware ADC downsampling (e.g., 2000 -> 1000/500/250/125 Hz) before envelope extraction."""
     if target_fs >= int(round(fs_raw)):
         return emg_raw, fs_raw
@@ -403,14 +417,15 @@ def simulate_adc_downsample(emg_raw: np.ndarray, fs_raw: float, target_fs: int) 
     nyq = fs_raw / 2.0
     cutoff = 0.45 * target_fs
     sos_aa = signal.butter(6, cutoff / nyq, btype="lowpass", output="sos")
-    filtered = signal.sosfiltfilt(sos_aa, emg_raw, axis=0)
+    filt = signal.sosfilt if causal else signal.sosfiltfilt
+    filtered = filt(sos_aa, emg_raw, axis=0)
     return filtered[::decim], float(fs_raw / decim)
 
 
 def process_recording_bytes(
     raw_bytes: bytes,
     fs_out: int = FS_OUT,
-    causal: bool = False,
+    causal: bool = True,
     sim_adc_fs: int | None = None,
 ) -> dict[str, Any]:
     """Decode one in-memory HDF5 recording and run the Wilbert-v2 DSP pipeline."""
@@ -438,7 +453,7 @@ def process_recording_bytes(
     # Optional ADC sampling-rate simulation on EMG before envelope DSP
     emg_in, fs_emg = emg_raw, fs
     if sim_adc_fs is not None and sim_adc_fs < int(round(fs)):
-        emg_in, fs_emg = simulate_adc_downsample(emg_raw, fs, sim_adc_fs)
+        emg_in, fs_emg = simulate_adc_downsample(emg_raw, fs, sim_adc_fs, causal=causal)
 
     env, p95_global, ch_p95 = to_envelope(emg_in, fs_emg, fs_out=fs_out, causal=causal)
     n = min(len(env), len(p))
@@ -470,11 +485,15 @@ def ingest_user_shards(
     shards_dir: str | Path,
     tar_url: str = FULL_TAR_URL,
     max_workers: int = 8,
-    causal: bool = False,
+    causal: bool = True,
     overwrite: bool = False,
     verbose: bool = True,
 ) -> pd.DataFrame:
-    """Stream raw HDF5s per user from S3 via HTTP Range and save compressed ``{user_id}.npz`` shards."""
+    """Stream raw HDF5s per user from S3 via HTTP Range and save compressed ``{user_id}.npz`` shards.
+
+    A cached shard is reused only if its ``version`` and ``causal`` flag both match; keep causal
+    and zero-phase shards in separate ``shards_dir`` folders.
+    """
     shards_dir = Path(shards_dir)
     users_dir = shards_dir / "users"
     users_dir.mkdir(parents=True, exist_ok=True)
@@ -489,7 +508,12 @@ def ingest_user_shards(
         if out_path.exists() and not overwrite:
             # Read lightweight QC summary from existing shard
             with np.load(out_path, allow_pickle=False) as z:
-                if "version" in z.files and int(z["version"]) == DATA_VERSION:
+                if (
+                    "version" in z.files
+                    and int(z["version"]) == DATA_VERSION
+                    and "causal" in z.files
+                    and bool(z["causal"]) == causal
+                ):
                     qc_rows.append(
                         {
                             "user": uid,
@@ -658,6 +682,8 @@ def load_user_shard(
             "fs": d["fs"],
             "version": d["version"],
         }
+        if "causal" in d:
+            d_out["causal"] = d["causal"]
         for k in (
             "filename", "session", "stage", "side", "moving_hand",
             "split", "generalization", "block_key", "held_out_user",
@@ -709,3 +735,22 @@ def sync_shards_to_local_ssd(
     if verbose:
         print(f"Local SSD sync: {len(user_ids)} requested, {copied} newly copied -> {dst_dir}")
     return Path(local_shards_dir)
+
+
+# ── Self-tests ────────────────────────────────────────────────────────────────
+def _self_test() -> None:
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(4000, 16)).astype(np.float32)
+    y = x.copy()
+    y[3000:] = rng.normal(size=(1000, 16))
+    # Compare unscaled envelopes: the p95 scale uses the whole recording, so it is not causal.
+    ex, px, _ = to_envelope(x, 2000.0, causal=True)
+    ey, py, _ = to_envelope(y, 2000.0, causal=True)
+    assert np.allclose(ex[:75] * px, ey[:75] * py, atol=1e-5), "causal envelope depends on future samples"
+    ez, pz, _ = to_envelope(y, 2000.0, causal=False)
+    assert not np.allclose(ex[:75] * px, ez[:75] * pz, atol=1e-5), "zero-phase path should differ"
+    print("s3_streaming self-tests passed")
+
+
+if __name__ == "__main__":
+    _self_test()
