@@ -4,11 +4,16 @@ This module enables Google Colab Pro (and low-disk machines) to work with the fu
 431.04 GiB emg2pose dataset without downloading or unpacking the raw archive:
 1. Build or load ``tar_index.csv`` (~2.3 MB) once via 512-byte HTTP Range header-hops.
 2. Fetch individual ~18 MB HDF5 recordings directly into RAM via HTTP Range requests.
-3. Run the exact Wilbert-v2 DSP pipeline (2000 Hz -> 50 Hz, 40x compression) on-the-fly.
-4. Persist compact compressed float32 per-user ``.npz`` shards (~35-40 MB/user).
+3. Run the Wilbert-v2 DSP pipeline (2000 Hz -> 50 Hz, 40x compression) on-the-fly, with
+   causal (forward-only) EMG filters by default.
+4. Optionally fill short interior pose gaps (issue #6); ``pose_valid`` always marks the original valid frames.
+5. Persist compact compressed float32 per-user ``.npz`` shards (~35-40 MB/user).
 
-Exact numerical parity with ``notebooks/experiments/01_data_prep/prep.py`` (DATA_VERSION=2)
-is preserved and verified by automated tests.
+With ``causal=False`` and no imputation the output has exact numerical parity with
+``notebooks/experiments/01_data_prep/prep.py`` (DATA_VERSION=2). The default ``causal=True``
+uses forward-only EMG filters, so the envelope never depends on future EMG samples
+(issue #3); it lags the zero-phase envelope by roughly 40-50 ms. Run ``python s3_streaming.py``
+to execute the self-tests.
 """
 
 from __future__ import annotations
@@ -36,6 +41,10 @@ POSE_CUTOFF_HZ: float = 6.0
 POSE_PAD: int = 2  # frames (40 ms) padded around each IK dropout
 POSE_MIN_LEN: int = 25  # valid stretches < 0.5 s discarded
 DATA_VERSION: int = 2
+
+IMPUTE_METHODS: tuple[str, ...] = ("ffill", "bfill", "median", "linear", "pchip")
+IMPUTE_METHOD: str | None = None  # set from the issue #6 benchmark (notebook 09); None = no imputation
+IMPUTE_MAX_GAP_S: float = 0.5
 
 METADATA_URL: str = "https://fb-ctrl-oss.s3.amazonaws.com/emg2pose/emg2pose_metadata.csv"
 FULL_TAR_URL: str = "https://fb-ctrl-oss.s3.amazonaws.com/emg2pose/emg2pose_dataset.tar"
@@ -318,18 +327,20 @@ def select_user_cohort(
     return {"train": chosen_train, "val": val_users, "test": test_users}
 
 
-# ── Wilbert-v2 DSP Functions (Exact Parity with prep.py) ──────────────────────
+# ── Wilbert-v2 DSP Functions (causal by default; prep.py parity with causal=False) ──
 def to_envelope(
     emg_raw: np.ndarray,
     fs: float,
     fs_out: int = FS_OUT,
-    causal: bool = False,
+    causal: bool = True,
 ) -> tuple[np.ndarray, float, np.ndarray]:
     """Raw EMG ``(T, 16)`` -> ``(env_scaled_f32, p95_global, ch_p95_16)``.
 
-    When ``causal=False`` (default), uses zero-phase ``sosfiltfilt`` / ``filtfilt``
-    matching ``notebooks/experiments/01_data_prep/prep.py`` verbatim.
-    When ``causal=True``, uses forward-only ``sosfilt`` / ``lfilter`` for causal ablations.
+    When ``causal=True`` (default), uses forward-only ``sosfilt`` / ``lfilter``, so the envelope
+    at time t depends only on EMG up to t (it lags the zero-phase envelope by ~40-50 ms).
+    When ``causal=False``, uses zero-phase ``sosfiltfilt`` / ``filtfilt`` matching
+    ``notebooks/experiments/01_data_prep/prep.py`` verbatim.
+    The returned scaling by the recording's 95th percentile uses the whole recording in both modes.
     """
     nyq = fs / 2.0
     sos_bp = signal.butter(4, [20.0 / nyq, min(450.0, 0.95 * nyq) / nyq], btype="bandpass", output="sos")
@@ -339,7 +350,10 @@ def to_envelope(
     if causal:
         x = signal.sosfilt(sos_bp, emg_raw, axis=0)
         x = signal.lfilter(b_notch, a_notch, x, axis=0)
-        env = signal.sosfilt(sos_lp, np.abs(x), axis=0)
+        rect = np.abs(x)
+        # Start the low-pass at the first sample's level instead of 0 to shorten the onset ramp.
+        zi = signal.sosfilt_zi(sos_lp)[:, :, None] * rect[0][None, None, :]
+        env, _ = signal.sosfilt(sos_lp, rect, axis=0, zi=zi)
     else:
         x = signal.sosfiltfilt(sos_bp, emg_raw, axis=0)
         x = signal.filtfilt(b_notch, a_notch, x, axis=0)
@@ -395,7 +409,61 @@ def split_labels(n: int, train_fraction: float = TRAIN_FRACTION, gap: int = GAP)
     return lab
 
 
-def simulate_adc_downsample(emg_raw: np.ndarray, fs_raw: float, target_fs: int) -> tuple[np.ndarray, float]:
+# ── Pose-gap imputation (issue #6) ────────────────────────────────────────────
+def runs(mask: np.ndarray) -> list[tuple[int, int]]:
+    """(start, stop) of every run of True in a 1-D bool array."""
+    e = np.diff(np.r_[0, mask.astype(np.int8), 0])
+    return list(zip(np.where(e == 1)[0], np.where(e == -1)[0]))
+
+
+def impute_gaps(
+    pose: np.ndarray,
+    valid: np.ndarray,
+    method: str = "linear",
+    max_gap_s: float = IMPUTE_MAX_GAP_S,
+    fs: int = FS_OUT,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fill interior invalid runs of one recording up to ``max_gap_s``; edge runs and longer runs stay unfilled.
+
+    Returns the filled pose (T, J) and a (T,) bool mask of imputed frames. ``pose_valid`` is not changed.
+    Only ``ffill`` uses no future pose.
+    """
+    from scipy.interpolate import PchipInterpolator
+
+    if method not in IMPUTE_METHODS:
+        raise ValueError(f"Unknown method={method!r}; choose from {IMPUTE_METHODS}")
+    out = pose.astype(np.float32).copy()
+    imputed = np.zeros(len(pose), dtype=bool)
+    if not valid.any():
+        return out, imputed
+    n, max_len = len(pose), int(round(max_gap_s * fs)) if np.isfinite(max_gap_s) else len(pose)
+    t_valid = np.where(valid)[0]
+    med = np.median(pose[valid], axis=0)
+    for a, b in runs(~valid):
+        if a == 0 or b == n or b - a > max_len:
+            continue
+        if method == "ffill":
+            out[a:b] = pose[a - 1]
+        elif method == "bfill":
+            out[a:b] = pose[b]
+        elif method == "median":
+            out[a:b] = med
+        elif method == "linear":
+            w = (np.arange(a, b) - (a - 1)) / (b - (a - 1))
+            out[a:b] = pose[a - 1] + w[:, None] * (pose[b] - pose[a - 1])
+        else:
+            x = np.r_[t_valid[t_valid < a][-4:], t_valid[t_valid >= b][:4]]
+            out[a:b] = PchipInterpolator(x, pose[x], axis=0)(np.arange(a, b))
+        imputed[a:b] = True
+    return out, imputed
+
+
+def simulate_adc_downsample(
+    emg_raw: np.ndarray,
+    fs_raw: float,
+    target_fs: int,
+    causal: bool = True,
+) -> tuple[np.ndarray, float]:
     """Anti-aliased hardware ADC downsampling (e.g., 2000 -> 1000/500/250/125 Hz) before envelope extraction."""
     if target_fs >= int(round(fs_raw)):
         return emg_raw, fs_raw
@@ -403,15 +471,18 @@ def simulate_adc_downsample(emg_raw: np.ndarray, fs_raw: float, target_fs: int) 
     nyq = fs_raw / 2.0
     cutoff = 0.45 * target_fs
     sos_aa = signal.butter(6, cutoff / nyq, btype="lowpass", output="sos")
-    filtered = signal.sosfiltfilt(sos_aa, emg_raw, axis=0)
+    filt = signal.sosfilt if causal else signal.sosfiltfilt
+    filtered = filt(sos_aa, emg_raw, axis=0)
     return filtered[::decim], float(fs_raw / decim)
 
 
 def process_recording_bytes(
     raw_bytes: bytes,
     fs_out: int = FS_OUT,
-    causal: bool = False,
+    causal: bool = True,
     sim_adc_fs: int | None = None,
+    impute_method: str | None = IMPUTE_METHOD,
+    impute_max_gap_s: float = IMPUTE_MAX_GAP_S,
 ) -> dict[str, Any]:
     """Decode one in-memory HDF5 recording and run the Wilbert-v2 DSP pipeline."""
     import h5py  # lazy import so pure-NumPy utilities work without h5py
@@ -438,18 +509,23 @@ def process_recording_bytes(
     # Optional ADC sampling-rate simulation on EMG before envelope DSP
     emg_in, fs_emg = emg_raw, fs
     if sim_adc_fs is not None and sim_adc_fs < int(round(fs)):
-        emg_in, fs_emg = simulate_adc_downsample(emg_raw, fs, sim_adc_fs)
+        emg_in, fs_emg = simulate_adc_downsample(emg_raw, fs, sim_adc_fs, causal=causal)
 
     env, p95_global, ch_p95 = to_envelope(emg_in, fs_emg, fs_out=fs_out, causal=causal)
     n = min(len(env), len(p))
     env = env[:n]
     p = p[:n]
     p_clean, p_valid = smooth_pose(p, valid_pose_mask(p), fs_out=fs_out)
+    if impute_method is None:
+        p_imputed = np.zeros(n, dtype=bool)
+    else:
+        p_clean, p_imputed = impute_gaps(p_clean, p_valid, impute_method, impute_max_gap_s, fs_out)
 
     return {
         "emg": env,
         "pose": p_clean.astype(np.float32),
         "pose_valid": p_valid.astype(bool),
+        "pose_imputed": p_imputed,
         "split": split_labels(n),
         "emg_scale_p95": np.float32(p95_global),
         "emg_ch_p95": ch_p95.astype(np.float32),
@@ -463,6 +539,10 @@ def process_recording_bytes(
 
 
 # ── Per-User Shard Ingestion & Loading ────────────────────────────────────────
+def _impute_tag(method: str | None) -> str:
+    return "none" if method is None else str(method)
+
+
 def ingest_user_shards(
     meta_df: pd.DataFrame,
     tar_index_df: pd.DataFrame,
@@ -470,11 +550,17 @@ def ingest_user_shards(
     shards_dir: str | Path,
     tar_url: str = FULL_TAR_URL,
     max_workers: int = 8,
-    causal: bool = False,
+    causal: bool = True,
+    impute_method: str | None = IMPUTE_METHOD,
+    impute_max_gap_s: float = IMPUTE_MAX_GAP_S,
     overwrite: bool = False,
     verbose: bool = True,
 ) -> pd.DataFrame:
-    """Stream raw HDF5s per user from S3 via HTTP Range and save compressed ``{user_id}.npz`` shards."""
+    """Stream raw HDF5s per user from S3 via HTTP Range and save compressed ``{user_id}.npz`` shards.
+
+    A cached shard is reused only if its ``version``, ``causal`` flag and imputation method all match;
+    keep causal and zero-phase shards in separate ``shards_dir`` folders.
+    """
     shards_dir = Path(shards_dir)
     users_dir = shards_dir / "users"
     users_dir.mkdir(parents=True, exist_ok=True)
@@ -489,13 +575,21 @@ def ingest_user_shards(
         if out_path.exists() and not overwrite:
             # Read lightweight QC summary from existing shard
             with np.load(out_path, allow_pickle=False) as z:
-                if "version" in z.files and int(z["version"]) == DATA_VERSION:
+                cached_tag = str(z["impute_method"]) if "impute_method" in z.files else "none"
+                if (
+                    "version" in z.files
+                    and int(z["version"]) == DATA_VERSION
+                    and "causal" in z.files
+                    and bool(z["causal"]) == causal
+                    and cached_tag == _impute_tag(impute_method)
+                ):
                     qc_rows.append(
                         {
                             "user": uid,
                             "n_recs": int(len(z["filename"])),
                             "n_frames": int(len(z["emg"])),
                             "pose_valid_frac": float(z["pose_valid"].mean()),
+                            "imputed_frac": float(z["pose_imputed"].mean()) if "pose_imputed" in z.files else 0.0,
                             "status": "cached",
                         }
                     )
@@ -512,7 +606,10 @@ def ingest_user_shards(
         def _worker(item: tuple[pd.Series, int, int]) -> tuple[pd.Series, dict[str, Any]]:
             row, off, sz = item
             raw = fetch_range_bytes(tar_url, off, sz)
-            proc = process_recording_bytes(raw, fs_out=FS_OUT, causal=causal)
+            proc = process_recording_bytes(
+                raw, fs_out=FS_OUT, causal=causal,
+                impute_method=impute_method, impute_max_gap_s=impute_max_gap_s,
+            )
             return row, proc
 
         results_map: dict[str, tuple[pd.Series, dict[str, Any]]] = {}
@@ -523,7 +620,9 @@ def ingest_user_shards(
                 results_map[fn] = fut.result()
 
         # Stack in deterministic sorted order
-        cols: dict[str, list[np.ndarray]] = {k: [] for k in ("emg", "pose", "pose_valid", "rec", "time_split")}
+        cols: dict[str, list[np.ndarray]] = {
+            k: [] for k in ("emg", "pose", "pose_valid", "pose_imputed", "rec", "time_split")
+        }
         meta_cols: dict[str, list[Any]] = {
             k: []
             for k in (
@@ -540,6 +639,7 @@ def ingest_user_shards(
             cols["emg"].append(proc["emg"])
             cols["pose"].append(proc["pose"])
             cols["pose_valid"].append(proc["pose_valid"])
+            cols["pose_imputed"].append(proc["pose_imputed"])
             cols["rec"].append(np.full(n_frames, r_idx, dtype=np.int16))
             cols["time_split"].append(proc["split"])
 
@@ -565,12 +665,15 @@ def ingest_user_shards(
         payload["fs"] = np.array(FS_OUT, dtype=np.int32)
         payload["version"] = np.array(DATA_VERSION, dtype=np.int32)
         payload["causal"] = np.array(bool(causal))
+        payload["impute_method"] = np.array(_impute_tag(impute_method))
+        payload["impute_max_gap_s"] = np.array(float(impute_max_gap_s))
 
         tmp_npz = out_path.with_suffix(".tmp.npz")
         np.savez_compressed(tmp_npz, **payload)
         tmp_npz.replace(out_path)
 
         valid_frac = float(payload["pose_valid"].mean())
+        imputed_frac = float(payload["pose_imputed"].mean())
         n_fr = int(len(payload["emg"]))
         qc_rows.append(
             {
@@ -578,6 +681,7 @@ def ingest_user_shards(
                 "n_recs": len(u_meta),
                 "n_frames": n_fr,
                 "pose_valid_frac": valid_frac,
+                "imputed_frac": imputed_frac,
                 "time_jumps": total_jumps,
                 "size_mb": round(out_path.stat().st_size / 1e6, 2),
                 "status": "ingested",
@@ -587,7 +691,8 @@ def ingest_user_shards(
             print(
                 f"[{u_i + 1:3d}/{len(user_ids):3d}] user={uid} | "
                 f"recs={len(u_meta):3d} | frames={n_fr:6d} | "
-                f"valid={valid_frac:5.1%} | {out_path.stat().st_size / 1e6:5.1f} MB"
+                f"valid={valid_frac:5.1%} | imputed={imputed_frac:5.1%} | "
+                f"{out_path.stat().st_size / 1e6:5.1f} MB"
             )
         del results_map, payload
         gc.collect()
@@ -610,6 +715,8 @@ def load_user_shard(
     - ``'wilbert_p95'``: exact ``prep.py`` scaling (per-recording global 95th percentile).
     - ``'raw_envelope'``: undo global p95 scaling back to unnormalized rectified envelope.
     - ``'per_channel_p95'``: rescale each channel separately by its own 95th percentile.
+
+    ``valid_only`` keeps only originally valid pose frames; imputed frames are marked by ``pose_imputed``.
     """
     path = Path(shards_dir) / "users" / f"{user_id}.npz"
     if not path.exists():
@@ -620,6 +727,8 @@ def load_user_shard(
 
     emg = d["emg"].astype(np.float32, copy=True)
     rec = d["rec"].astype(np.int32)
+    if "pose_imputed" not in d:
+        d["pose_imputed"] = np.zeros(len(rec), dtype=bool)
 
     if scaling == "raw_envelope":
         scales = d["emg_scale_p95"][rec][:, None]
@@ -652,12 +761,16 @@ def load_user_shard(
             "emg": emg[frame_mask],
             "pose": d["pose"][frame_mask].astype(np.float32),
             "pose_valid": d["pose_valid"][frame_mask].astype(bool),
+            "pose_imputed": d["pose_imputed"][frame_mask].astype(bool),
             "rec": remap[rec[frame_mask]],
             "time_split": d["time_split"][frame_mask],
             "user": d["user"],
             "fs": d["fs"],
             "version": d["version"],
         }
+        for k in ("causal", "impute_method", "impute_max_gap_s"):
+            if k in d:
+                d_out[k] = d[k]
         for k in (
             "filename", "session", "stage", "side", "moving_hand",
             "split", "generalization", "block_key", "held_out_user",
@@ -709,3 +822,36 @@ def sync_shards_to_local_ssd(
     if verbose:
         print(f"Local SSD sync: {len(user_ids)} requested, {copied} newly copied -> {dst_dir}")
     return Path(local_shards_dir)
+
+
+# ── Self-tests ────────────────────────────────────────────────────────────────
+def _self_test() -> None:
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(4000, 16)).astype(np.float32)
+    y = x.copy()
+    y[3000:] = rng.normal(size=(1000, 16))
+    # Compare unscaled envelopes: the p95 scale uses the whole recording, so it is not causal.
+    ex, px, _ = to_envelope(x, 2000.0, causal=True)
+    ey, py, _ = to_envelope(y, 2000.0, causal=True)
+    assert np.allclose(ex[:75] * px, ey[:75] * py, atol=1e-5), "causal envelope depends on future samples"
+    ez, pz, _ = to_envelope(y, 2000.0, causal=False)
+    assert not np.allclose(ex[:75] * px, ez[:75] * pz, atol=1e-5), "zero-phase path should differ"
+
+    t = np.arange(500)
+    pose = np.c_[np.sin(t / 20), np.cos(t / 30)].astype(np.float32)
+    valid = np.ones(500, bool)
+    valid[[0, 1]] = False
+    valid[100:110] = False
+    valid[300:400] = False
+    for method in IMPUTE_METHODS:
+        filled, imputed = impute_gaps(pose, valid, method, max_gap_s=0.5, fs=50)
+        assert imputed[100:110].all(), f"{method}: short interior gap not filled"
+        assert not imputed[:2].any() and not imputed[300:400].any(), f"{method}: edge or long gap filled"
+        assert np.array_equal(filled[valid], pose[valid]), f"{method}: valid frames changed"
+    filled, _ = impute_gaps(pose, valid, "linear", max_gap_s=0.5, fs=50)
+    assert np.abs(filled[100:110] - pose[100:110]).max() < 0.05, "linear fill far from a smooth signal"
+    print("s3_streaming self-tests passed")
+
+
+if __name__ == "__main__":
+    _self_test()
